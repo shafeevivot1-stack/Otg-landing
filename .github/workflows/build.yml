@@ -1,0 +1,260 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build.yml']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/shafee/usbjump
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "UsbJump"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.shafee.usbjump"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.shafee.usbjump"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+
+              <application android:label="USB Jump"
+                  android:icon="@android:drawable/ic_lock_silent_mode_off"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".WatchService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Open settings when USB earphone is inserted"/>
+                  </service>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/shafee/usbjump/App.kt <<'EOF'
+          package com.shafee.usbjump
+
+          import android.Manifest
+          import android.app.*
+          import android.content.*
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.media.*
+          import android.net.Uri
+          import android.os.*
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          fun openDevicesPage(c: Context) {
+              val intents = listOf(
+                  Intent().setClassName("com.android.settings",
+                      "com.android.settings.Settings\$ConnectedDeviceDashboardActivity"),
+                  Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
+                  Intent(Settings.ACTION_SETTINGS)
+              )
+              for (i in intents) {
+                  try {
+                      c.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                      return
+                  } catch (e: Exception) { }
+              }
+          }
+
+          class WatchService : Service() {
+              private lateinit var audio: AudioManager
+              private val known = mutableSetOf<Int>()
+              private var lastOpen = 0L
+
+              private val callback = object : AudioDeviceCallback() {
+                  override fun onAudioDevicesAdded(devices: Array<out AudioDeviceInfo>) {
+                      val fresh = devices.filter { it.isSink && isEarphone(it) && known.add(it.id) }
+                      if (fresh.isNotEmpty() && SystemClock.elapsedRealtime() - lastOpen > 2000) {
+                          lastOpen = SystemClock.elapsedRealtime()
+                          openDevicesPage(this@WatchService)
+                      }
+                  }
+                  override fun onAudioDevicesRemoved(devices: Array<out AudioDeviceInfo>) {
+                      devices.forEach { known.remove(it.id) }
+                  }
+              }
+
+              private fun isEarphone(d: AudioDeviceInfo) =
+                  d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                  d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                  d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                  d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("watch", "Watcher", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "watch")
+                      .setContentTitle("USB Jump is watching")
+                      .setContentText("Insert your earphone to open devices settings")
+                      .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+                      .build())
+                  audio = getSystemService(AudioManager::class.java)
+                  // ignore what is already plugged in
+                  audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).forEach { known.add(it.id) }
+                  audio.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int) = START_STICKY
+              override fun onBind(i: Intent?): IBinder? = null
+              override fun onDestroy() {
+                  audio.unregisterAudioDeviceCallback(callback)
+                  super.onDestroy()
+              }
+          }
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  if (i.action == Intent.ACTION_BOOT_COMPLETED &&
+                      c.getSharedPreferences("p", 0).getBoolean("on", false))
+                      c.startForegroundService(Intent(c, WatchService::class.java))
+              }
+          }
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun button(label: String, color: String, action: () -> Unit) =
+                  Button(this).apply {
+                      text = label
+                      isAllCaps = false
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor(color))
+                          cornerRadius = dp(16).toFloat()
+                      }
+                      layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(14) }
+                      setOnClickListener { action() }
+                  }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  status = TextView(this).apply {
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                      setPadding(0, dp(12), 0, dp(20))
+                  }
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.BLACK)
+                      setPadding(dp(24), dp(24), dp(24), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "🎧 USB Jump"
+                      textSize = 32f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                  })
+                  root.addView(status)
+                  root.addView(button("1. Allow display over other apps", "#2A3552") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:$packageName")))
+                  })
+                  root.addView(button("2. Start watching", "#4C7DF0") { setWatching(true) })
+                  root.addView(button("Stop", "#5A2A2A") { setWatching(false) })
+                  root.addView(button("Test: open the page", "#333333") { openDevicesPage(this) })
+                  setContentView(root)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun setWatching(on: Boolean) {
+                  if (on && !Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Do step 1 first", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  getSharedPreferences("p", 0).edit().putBoolean("on", on).apply()
+                  val i = Intent(this, WatchService::class.java)
+                  if (on) startForegroundService(i) else stopService(i)
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val on = getSharedPreferences("p", 0).getBoolean("on", false)
+                  status.text = if (on) "● Watching" else "○ Stopped"
+                  status.setTextColor(Color.parseColor(if (on) "#5CD68A" else "#999999"))
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsbJump-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
